@@ -40,6 +40,9 @@ M._dir_watchers = {} -- directory -> fs_event handle (Linux events are not recur
 M._dir_inodes = {} -- directory -> inode, for rename-replaced folders
 M._new_file_timers = {} -- disk path -> stability timer
 M._creating = {} -- project path -> true while create/upload is in flight
+M._forgotten = {} -- disk path -> bytes left behind by a fileRef deleted on Overleaf
+M._closed_syncs = {} -- token -> project path while _sync_closed_doc sends a disk edit
+M._syncing_all = nil -- the generation whose sync_all is still joining documents
 M._folder_pending = {} -- project folder path -> waiting callbacks
 M._new_file_state = nil -- state passed to sync_all, for directory events
 M._generation = 0 -- invalidates callbacks when switching projects
@@ -248,6 +251,8 @@ function M.stop()
   end
   M._new_file_timers = {}
   M._creating = {}
+  M._closed_syncs = {}
+  M._forgotten = {}
   M._folder_pending = {}
   M._new_file_state = nil
   for _, w in pairs(M._watchers) do
@@ -283,6 +288,24 @@ end
 --- Whether a sync directory is active for the current project
 ---@return boolean
 function M.active() return M._sync_dir ~= nil end
+
+--- Whether a changed or new mirror file is still on its way to Overleaf, or
+--- the first sync, which finds edits made while not connected, is not done.
+---@return string[] what is on its way; empty when nothing is
+function M.unsent()
+  local names = {}
+  if M._syncing_all == M._generation then names['the first sync of the project'] = true end
+  for _, work in ipairs({ M._file_timers, M._uploading, M._new_file_timers, M._creating, M._closed_syncs }) do
+    for key, value in pairs(work) do
+      local path = type(key) == 'string' and key or value
+      local prefix = (M._sync_dir or '') .. '/'
+      names[path:sub(1, #prefix) == prefix and path:sub(#prefix + 1) or path] = true
+    end
+  end
+  local list = vim.tbl_keys(names)
+  table.sort(list)
+  return list
+end
 
 --- Get the local file path for a document
 ---@param doc_path string Overleaf document path
@@ -486,6 +509,14 @@ function M.unwatch(doc, cancel_write)
   end
 end
 
+--- Drop directories a move left empty (fs_rmdir refuses non-empty ones).
+local function drop_empty_dirs(moved_from)
+  local dir = vim.fn.fnamemodify(moved_from, ':h')
+  while #dir > #M._sync_dir and vim.uv.fs_rmdir(dir) do
+    dir = vim.fn.fnamemodify(dir, ':h')
+  end
+end
+
 --- Follow a document path change without rewriting its mirrored content.
 ---@param old_path string previous Overleaf path
 ---@param doc table document already carrying its new path
@@ -505,11 +536,7 @@ function M.move_doc(old_path, doc)
     vim.fn.mkdir(vim.fn.fnamemodify(to, ':h'), 'p', SYNC_DIR_MODE)
     local ok, err = os.rename(from, to)
     if not ok then config.log('warn', 'Could not move mirror %s: %s', old_path, tostring(err)) end
-    -- Drop directories the move left empty (fs_rmdir refuses non-empty ones).
-    local dir = vim.fn.fnamemodify(from, ':h')
-    while #dir > #M._sync_dir and vim.uv.fs_rmdir(dir) do
-      dir = vim.fn.fnamemodify(dir, ':h')
-    end
+    drop_empty_dirs(from)
   end
   M._last_written[to], M._last_written[from] = M._last_written[from], nil
   M._deleted[to], M._deleted[from] = M._deleted[from], nil
@@ -779,6 +806,12 @@ function M._sync_closed_doc(doc, new_content, callback)
   -- as the in-sync state at once, so that a revert to these bytes while the
   -- join is under way is not taken for our own echo. A failure puts the base
   -- back (see `unsent`).
+  local token, done = {}, callback
+  M._closed_syncs[token] = doc.path
+  callback = function(...)
+    M._closed_syncs[token] = nil
+    done(...)
+  end
   local base = M._last_written[path]
   M._last_written[path] = new_content
   local function snapshot(text, version)
@@ -1235,6 +1268,9 @@ end
 --- Called on directory events as well as at the end of the initial sync.
 function M.scan_new_files(state, manual)
   if not M._sync_dir then return end
+  for path, bytes in pairs(M._forgotten) do
+    if read_bytes(path) ~= bytes then M._forgotten[path] = nil end
+  end
   local seen = {}
   local function visit(dir, prefix)
     seen[dir] = true
@@ -1255,6 +1291,7 @@ function M.scan_new_files(state, manual)
           and M._last_written[path] == nil
           and not M._creating[rel]
           and not M._held[path]
+          and not M._forgotten[path]
         then
           check_stable_file(path, state, manual)
         end
@@ -1465,6 +1502,11 @@ function M.forget_file(entry)
   end
   M._files[entry.path] = nil
   M._last_uploaded[path] = nil
+  -- The file stays on disk. These bytes are not imported as a new file, but
+  -- another file put in its place is.
+  M._forgotten[path] = read_bytes(path)
+  M._last_written[path] = nil
+  M._held[path] = nil
 end
 
 --- Follow a rename of a mirrored fileRef: move the disk copy and the watcher.
@@ -1473,9 +1515,18 @@ end
 function M.rename_file(old_path, entry)
   if not M._sync_dir then return end
   local state = M._files[old_path]
-  if not state then return end
   local from = M._sync_dir .. '/' .. old_path
   local to = M._sync_dir .. '/' .. entry.path
+  if not state then
+    -- A binary: not watched, but left behind it would be imported as a new file.
+    if not vim.uv.fs_lstat(from) or vim.uv.fs_lstat(to) then return end
+    vim.fn.mkdir(vim.fn.fnamemodify(to, ':h'), 'p', SYNC_DIR_MODE)
+    if os.rename(from, to) then
+      M._last_written[to], M._last_written[from] = M._last_written[from], nil
+      drop_empty_dirs(from)
+    end
+    return
+  end
   M._stop_file_watcher(from)
   M._files[old_path] = nil
   vim.fn.mkdir(vim.fn.fnamemodify(to, ':h'), 'p', SYNC_DIR_MODE)
@@ -1504,7 +1555,10 @@ function M._on_file_ref_changed(path, entry)
     if data == M._last_written[path] then return end -- our own mirror write
     if data == M._last_uploaded[path] then return end -- already on Overleaf
     if data == M._uploading[path] then return end -- on its way (a :w in Neovim uploads directly)
-    if known and data == known.content then return end
+    if known and data == known.content then
+      M._held[path] = nil -- reverted after a failed upload
+      return
+    end
 
     -- Same guard as docs: a truncated read mid-write must not wipe the file
     if #data == 0 and known and known.content and #known.content > 0 then
@@ -1557,6 +1611,7 @@ function M.upload_file(entry, local_path, data, callback, state_override)
     if M._uploading[local_path] == data then M._uploading[local_path] = nil end
     if err then
       config.log('error', 'Upload failed for %s: %s', entry.path, err.message)
+      M._held[local_path] = true
       callback(err)
       return
     end
@@ -1653,10 +1708,12 @@ function M.sync_all(state, project_tree, callback)
   end
   manifest_open(state.project_id)
   local sync_generation = M._generation
+  M._syncing_all = sync_generation
 
   local docs = {}
   local files = {}
   local function finish()
+    if M._syncing_all == sync_generation then M._syncing_all = nil end
     if M._manifest_new and M._generation == sync_generation then
       M._manifest_new = false
       M.flush_manifest()
