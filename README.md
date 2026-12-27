@@ -438,6 +438,26 @@ claude
 
 Claude Code can now read all your LaTeX files and make edits that sync back to Overleaf in real-time.
 
+### Programmatic CLI (`scripts/overleaf-ctl.lua`)
+
+External tools and agents can trigger Overleaf compiles, inspect compile diagnostics/logs, and run project operations through the already-connected Neovim session over RPC (no extra Overleaf login or socket connection):
+
+```bash
+# Run from inside a synced project directory (or pass --project NAME / --dir PATH)
+nvim --clean -l scripts/overleaf-ctl.lua sessions
+nvim --clean -l scripts/overleaf-ctl.lua status
+nvim --clean -l scripts/overleaf-ctl.lua tree
+nvim --clean -l scripts/overleaf-ctl.lua sync-status
+nvim --clean -l scripts/overleaf-ctl.lua compile
+nvim --clean -l scripts/overleaf-ctl.lua main 0_Prelim/thesis.tex
+nvim --clean -l scripts/overleaf-ctl.lua rename old.tex new.tex
+nvim --clean -l scripts/overleaf-ctl.lua delete unused.tex
+```
+
+Every command outputs JSON to stdout and exits non-zero on failure. `compile` drains pending edits, compiles on Overleaf, writes both the compiled PDF (`overleaf_<project>.pdf`) and compile log (`overleaf_<project>.log`) to the private download directory, refreshes the PDF viewer if open, and returns structured `errors` and `warnings` along with `pdf_path` and `log_path`.
+
+Session descriptors (`session-<pid>.json`, mode `0600`) are written to the private per-user download directory on connect and removed on disconnect/exit; `overleaf-ctl.lua` verifies file ownership and permissions before connecting to any RPC socket.
+
 ## Modes
 
 The same three modes as Overleaf's editor. Switch with `:Overleaf mode <name>`,

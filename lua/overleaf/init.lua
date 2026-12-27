@@ -6,6 +6,7 @@ local buffer = require('overleaf.buffer')
 local sync = require('overleaf.sync')
 local viewer = require('overleaf.viewer')
 local mode = require('overleaf.mode')
+local ctl = require('overleaf.ctl')
 
 local M = {}
 
@@ -121,6 +122,7 @@ M._state = {
   public_id = nil, -- the current socket's id
   user_id = nil, -- the signed-in user's id, for per-user project settings
   pdf_path = nil, -- where the last compile's output.pdf landed
+  log_path = nil, -- where the last compile's output.log landed
   pdf_opened = {}, -- path -> true once a viewer has been launched for it
   pdf_pid = nil, -- viewer process, when we started it (used to find it on D-Bus)
   build_id = nil, -- identifier of the last compile
@@ -157,6 +159,7 @@ function M.setup(opts)
     group = group,
     callback = function()
       remove_server_state(M._state.pdf_path)
+      ctl.remove_session()
       sync.flush_manifest()
     end,
   })
@@ -335,6 +338,7 @@ function M._connect_project(cookie, project_id, project_name)
 
     -- Start file sync (if sync_dir configured)
     sync.start(project_name)
+    ctl.write_session(M._state)
     sync.sync_all(M._state, project._project_tree)
 
     -- Show tree immediately
@@ -1531,7 +1535,9 @@ function M.compile()
       config.log('warn', 'Compile status: %s', result.status)
     end
 
-    vim.schedule(function() M._parse_compile_log(result.log or '') end)
+    local log_text = result.log or ''
+    M._state.log_path = ctl.write_compile_log(M._state.project_name, log_text)
+    vim.schedule(function() M._parse_compile_log(log_text) end)
   end)
 end
 
@@ -1634,7 +1640,10 @@ local function fetch_synctex_db(output_files, clsi_server_id, callback)
   end)
 end
 
-function M._open_pdf(output_files, clsi_server_id)
+function M._open_pdf(output_files, clsi_server_id, on_done)
+  local function finish(err)
+    if on_done then on_done(err) end
+  end
   local pdf_file = nil
   for _, f in ipairs(output_files) do
     if f.path == 'output.pdf' then
@@ -1644,6 +1653,7 @@ function M._open_pdf(output_files, clsi_server_id)
   end
   if not pdf_file or not pdf_file.url then
     config.log('error', 'Compile succeeded but no output.pdf was returned')
+    finish('Compile succeeded but no output.pdf was returned')
     return
   end
 
@@ -1660,6 +1670,7 @@ function M._open_pdf(output_files, clsi_server_id)
   }, function(err, result)
     if err then
       config.log('error', 'PDF download failed: %s', err.message)
+      finish(err.message)
       return
     end
     if M._state.pdf_path and M._state.pdf_path ~= result.path then remove_server_state(M._state.pdf_path) end
@@ -1667,6 +1678,7 @@ function M._open_pdf(output_files, clsi_server_id)
     write_server_state(result.path)
     M._state.synctex_path = nil
     M._state.synctex_root = nil
+    finish(nil)
 
     fetch_synctex_db(output_files, clsi_server_id, function(db_err)
       if db_err then
@@ -2264,6 +2276,7 @@ function M._teardown(stop_bridge, callback)
 
   -- Stop file sync watchers
   remove_server_state(M._state.pdf_path)
+  ctl.remove_session()
   sync.stop()
 
   -- Clear collaborator cursors and comments
@@ -2317,6 +2330,7 @@ function M._teardown(stop_bridge, callback)
   M._state.public_id = nil
   M._state.root_doc_id = nil
   M._state.pdf_path = nil
+  M._state.log_path = nil
   M._state.pdf_opened = {}
   M._state.pdf_pid = nil
   M._state.build_id = nil

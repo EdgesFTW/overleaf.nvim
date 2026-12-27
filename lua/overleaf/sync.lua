@@ -1275,9 +1275,12 @@ function M.scan_new_files(state, manual)
 end
 
 --- Compare regular disk files with the project tree, including held edits.
-function M.status(project_tree)
+---@param project_tree table
+---@param opts table|nil { silent = boolean }
+function M.status(project_tree, opts)
+  opts = opts or {}
   if not M._sync_dir then
-    config.log('warn', 'File sync not enabled (set sync_dir in config)')
+    if not opts.silent then config.log('warn', 'File sync not enabled (set sync_dir in config)') end
     return nil
   end
   local known = {}
@@ -1314,18 +1317,20 @@ function M.status(project_tree)
   for _, list in pairs(result) do
     table.sort(list)
   end
-  local lines = { 'Mirror status:' }
-  for _, group in ipairs({
-    { 'Disk only', result.disk_only },
-    { 'Missing on disk', result.missing_on_disk },
-    { 'Held changes', result.held },
-  }) do
-    table.insert(lines, string.format('%s (%d):', group[1], #group[2]))
-    for _, path in ipairs(group[2]) do
-      table.insert(lines, '  ' .. path)
+  if not opts.silent then
+    local lines = { 'Mirror status:' }
+    for _, group in ipairs({
+      { 'Disk only', result.disk_only },
+      { 'Missing on disk', result.missing_on_disk },
+      { 'Held changes', result.held },
+    }) do
+      table.insert(lines, string.format('%s (%d):', group[1], #group[2]))
+      for _, path in ipairs(group[2]) do
+        table.insert(lines, '  ' .. path)
+      end
     end
+    vim.notify(table.concat(lines, '\n'), vim.log.levels.INFO)
   end
-  vim.notify(table.concat(lines, '\n'), vim.log.levels.INFO)
   return result
 end
 
