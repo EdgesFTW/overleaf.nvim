@@ -252,7 +252,7 @@ const handlers = {
   },
 
   async compile(params) {
-    const { cookie, csrfToken, projectId } = params;
+    const { cookie, csrfToken, projectId, timeoutMs } = params;
     if (!cookie || !csrfToken || !projectId) {
       throw { code: 'MISSING_PARAM', message: 'cookie, csrfToken, and projectId are required' };
     }
@@ -260,7 +260,8 @@ const handlers = {
     const compileRes = await auth.httpPost(
       `${BASE_URL}/project/${projectId}/compile?auto_compile=true&editorId=${EDITOR_ID}`,
       cookie, csrfToken,
-      { check: 'silent', draft: false, incrementalCompilesEnabled: true, stopOnFirstError: false }
+      { check: 'silent', draft: false, incrementalCompilesEnabled: true, stopOnFirstError: false },
+      timeoutMs // Overleaf answers only once the build has finished
     );
 
     if (compileRes.status !== 200) {
@@ -371,6 +372,25 @@ const handlers = {
     const tmpPath = downloadPath(dir, fileName === undefined ? fileId : fileName);
     await fetchToFile(`${BASE_URL}/project/${projectId}/file/${fileId}`, cookie, tmpPath);
     return { path: tmpPath };
+  },
+
+  // Change the project's main (root) document. Overleaf compiles whatever
+  // rootDoc_id points at; there is no per-compile override (a rootDoc_id in the
+  // compile body is ignored), so this project setting is the only lever.
+  async setRootDoc(params) {
+    const { cookie, csrfToken, projectId, rootDocId } = params;
+    if (!cookie || !csrfToken || !projectId || !rootDocId) {
+      throw { code: 'MISSING_PARAM', message: 'cookie, csrfToken, projectId, and rootDocId are required' };
+    }
+    const res = await auth.httpPost(
+      `${BASE_URL}/project/${projectId}/settings`,
+      cookie, csrfToken,
+      { rootDocId }
+    );
+    if (res.status !== 200 && res.status !== 204) {
+      throw { code: 'SET_ROOT_DOC_FAILED', message: `Setting main document failed: ${res.status} ${res.body}` };
+    }
+    return { rootDocId };
   },
 
   async createDoc(params) {
@@ -636,4 +656,4 @@ if (require.main === module) {
   console.log('Bridge started');
 }
 
-module.exports = { _internal: { redirectPolicy, downloadPath, fetchToFile } };
+module.exports = { _internal: { redirectPolicy, downloadPath, fetchToFile, handlers } };

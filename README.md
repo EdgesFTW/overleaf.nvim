@@ -33,6 +33,7 @@ the original copyright.
 | Inverse search (SyncTeX) | Viewer clicks jump to project source. Zathura and Evince use D-Bus signals; Okular uses an editor callback to the running Neovim. See [SyncTeX inverse search](#synctex-inverse-search). |
 | Forward search (SyncTeX) | `:Overleaf forward` moves zathura, Okular or Evince using the downloaded SyncTeX database. See [SyncTeX forward search](#synctex-forward-search). |
 | Compiling does not steal focus | Every compile relaunched the PDF viewer, so the window manager pulled focus away from Neovim — which makes compiling on `:w` unusable. The output is written to the same path on every build, so a viewer that reloads on change is already current; `pdf_auto_open` now launches it for the first compile only by default, and downloads are staged through a sibling file and renamed so a watching viewer never reads a half-written PDF. |
+| Command line control | `overleaf-ctl` compiles, renames, deletes and reports status as JSON through the running Neovim, for agents and scripts. See [Command line control](#command-line-control-overleaf-ctl). |
 | Relocatable keymap prefix | Every default key was hardcoded under `<leader>o`, and the documented `keys = false` escape hatch did not work (`opts.keys or true` is always truthy), so a collision with another `<leader>o` plugin could only be resolved by unmapping keys by hand. `keymap_prefix` moves the whole set, `keymaps = false` disables it, and the prefix is labelled in which-key when it is installed. |
 | `env_file` accepts `~` and `$VAR` | `io.open` takes paths literally, so `~/.overleaf.env` was read as a directory named `~` and silently failed. Same intent as unmerged [#23](https://github.com/richwomanbtc/overleaf.nvim/pull/23). |
 
@@ -437,6 +438,75 @@ claude
 ```
 
 Claude Code can now read all your LaTeX files and make edits that sync back to Overleaf in real-time.
+
+### Command line control: `overleaf-ctl`
+
+`scripts/overleaf-ctl.lua` lets external tools and agents use the project that is
+open in a running Neovim, without another login or connection. The script is
+self-contained. Put it on your `PATH` under any name, from wherever the plugin is
+installed:
+
+```bash
+ln -s ~/.local/share/nvim/lazy/overleaf.nvim/scripts/overleaf-ctl.lua ~/.local/bin/overleaf-ctl
+```
+
+(In Neovim, `:echo nvim_get_runtime_file('scripts/overleaf-ctl.lua', 0)[0]` prints
+the path.) It needs `nvim` on the `PATH`, and works from any directory.
+
+**Use files for content and the CLI for the rest.** With `sync_dir` set, saving a
+file in the mirror is the upload:
+
+| To | Do |
+|---|---|
+| Read or edit a document | Read or edit the file in the mirror. |
+| Add a document | Create the file. Needs `sync_new_files`; otherwise it stays local. |
+| Upload a new image or PDF | Copy it into the mirror. Needs its extension in `sync_new_files.binary`. |
+| Replace an image or PDF | `overleaf-ctl delete fig.png`, then copy the new one into the mirror as above. Only overwriting it is not sent, and `sync-status` does not show it. |
+| Check that everything was sent | `sync-status`: `sending` is false, and `held`, `conflicts` and `disk_only` are empty |
+| Rename | `overleaf-ctl rename old.tex new.tex`, which also renames the local file. `mv` is not sent. |
+| Delete | `overleaf-ctl delete old.tex`, then `rm` the local file, which is left in place. `rm` alone is not sent. |
+| Compile | `overleaf-ctl compile`. It first waits until saved edits and uploads are sent. |
+
+| Command | Result, besides `ok` and `project_name` |
+|---|---|
+| `sessions` | `sessions`: `project_name`, `project_id`, `sync_dir` (the mirror), `server`, `pid`; `ignored`: unusable session files and why |
+| `status` | `mode`, `root_doc`, `sync_dir`, `pdf_path`, `log_path`, `sync` |
+| `sync-status` | `disk_only`, `missing_on_disk`, `held`, `conflicts` (paths), `sending` |
+| `tree` | `entries`: `path`, `name`, `type` (`doc`, `file`, `folder`), `id`, `is_main` |
+| `compile` | `status`, `pdf_path`, `log_path`, `errors`, `warnings` (each `file`, `line`, `message`), `held`, `conflicts` |
+| `main [path]` | `main` |
+| `rename <path> <name>` | `old_path`, `new_path` |
+| `delete [-r] <path>` | `deleted`, `type`. A folder that is not empty needs `-r`. |
+
+- **Paths** are project paths, such as `chapters/intro.tex`. `<name>` has no slash.
+- **Output** is one line of JSON. The exit status is 0 if `ok`, 1 if not, and 2 for
+  a usage error. On failure, `error` says what failed, why, and what to do. Fields
+  without a value are left out.
+- **Compile**: `ok` means that a PDF was built and downloaded. LaTeX often builds
+  one despite errors, so check `errors` too. If there is no new PDF, `pdf_path` is
+  left out and `previous_pdf_path` names the older one. The viewer opens or
+  reloads as after `:Overleaf compile` (see `pdf_auto_open`).
+- **Edits missing from the PDF**: `held` lists files whose edits were not sent (an
+  upload failed, or the mode forbids it). `conflicts` lists `.overleaf-conflict.<n>`
+  copies of edits that clashed with a collaborator's: merge each by hand, then
+  delete the copy. If edits are still unsent after 15 s, nothing is compiled.
+- **Which project**: one of `--project <name|id>`, `--dir <path>` or `--server <addr>`.
+  Otherwise it is the mirror containing the current directory, or else the only
+  session. `rename`, `delete` and setting `main` never fall back to the only
+  session, so outside the mirror they need one of these options.
+- **Time limit**: `--timeout <seconds>`, by default 30, and 300 for `compile`. After
+  a timeout Overleaf may still finish the request. Neovim stays usable meanwhile.
+- `overleaf-ctl --help` lists all options.
+
+`delete` asks no confirmation. The modes below apply: in viewing mode, `rename`,
+`delete` and setting `main` are refused.
+
+**Security.** While connected, each session keeps a `session-<pid>.json` (mode 0600)
+in `$XDG_STATE_HOME/overleaf-nvim`, by default `~/.local/state/overleaf-nvim`. It
+holds the Neovim socket address and the project, never the cookie. The CLI ignores
+session files and sockets that another user owns or could change. Neovim's socket
+accepts any command, so a sandboxed agent that may reach it can run code outside
+its sandbox, as you.
 
 ## Modes
 

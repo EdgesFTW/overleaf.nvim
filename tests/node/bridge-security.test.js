@@ -20,6 +20,35 @@ async function test(name, fn) {
 async function main() {
   console.log('\nBridge Security Tests:');
 
+  await test('a POST waits as long as its caller allows, for slow compiles', async () => {
+    const { httpPost } = require('../../node/auth');
+    const server = http.createServer((req, res) => setTimeout(() => res.end('{}'), 300));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${server.address().port}/compile`;
+    try {
+      await assert.rejects(httpPost(url, 'c', 't', {}, 50), /Request timeout/);
+      assert.equal((await httpPost(url, 'c', 't', {}, 5000)).status, 200);
+    } finally {
+      server.close();
+    }
+  });
+
+  await test('every bridge method the plugin requests has a handler', () => {
+    const { _internal: { handlers } } = require('../../node/bridge');
+    const dir = path.join(__dirname, '../../lua/overleaf');
+    const used = new Set();
+    for (const file of fs.readdirSync(dir).filter(name => name.endsWith('.lua'))) {
+      const source = fs.readFileSync(path.join(dir, file), 'utf8');
+      for (const pattern of [/bridge\.request\(\s*'(\w+)'/g, /\bchange\(\s*state,[^\n]*?'(\w+)', (?:\{|params)/g]) {
+        for (const match of source.matchAll(pattern)) used.add(match[1]);
+      }
+    }
+    for (const method of ['setRootDoc', 'compile', 'renameEntity', 'deleteEntity']) {
+      assert(used.has(method), `${method} should be found in the Lua sources`);
+    }
+    assert.deepEqual([...used].filter(method => !handlers[method]), []);
+  });
+
   await test('same-origin redirect keeps the cookie', () => {
     const next = redirectPolicy('https://www.overleaf.com/a', '/b');
     assert.equal(next.url, 'https://www.overleaf.com/b');

@@ -161,7 +161,7 @@ async function updateCookies(cookie) {
   return cookie;
 }
 
-function httpPost(url, cookie, csrfToken, body) {
+function httpPost(url, cookie, csrfToken, body, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     const httpModule = parsed.protocol === 'http:' ? http : https;
@@ -190,7 +190,7 @@ function httpPost(url, cookie, csrfToken, body) {
     });
 
     req.on('error', reject);
-    req.setTimeout(30000, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('Request timeout'));
     });
     req.write(data);

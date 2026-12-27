@@ -85,7 +85,11 @@ end
 
 function M.is_running() return M._job_id ~= nil and M._started end
 
-function M.request(method, params, callback)
+---@param method string
+---@param params table|nil
+---@param callback function|nil called with (err, result)
+---@param timeout_ms number|nil default 30 s
+function M.request(method, params, callback, timeout_ms)
   if not M._job_id then
     if callback then callback({ code = 'NOT_STARTED', message = 'Bridge not started' }, nil) end
     return
@@ -100,8 +104,7 @@ function M.request(method, params, callback)
     params = params or {},
   })
 
-  -- Set timeout (30s)
-  local timer = vim.fn.timer_start(30000, function()
+  local timer = vim.fn.timer_start(timeout_ms or 30000, function()
     local pending = M._pending[id]
     M._pending[id] = nil
     if pending and pending.callback then

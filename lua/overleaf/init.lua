@@ -6,6 +6,7 @@ local buffer = require('overleaf.buffer')
 local sync = require('overleaf.sync')
 local viewer = require('overleaf.viewer')
 local mode = require('overleaf.mode')
+local ctl = require('overleaf.ctl')
 
 local M = {}
 
@@ -121,6 +122,7 @@ M._state = {
   public_id = nil, -- the current socket's id
   user_id = nil, -- the signed-in user's id, for per-user project settings
   pdf_path = nil, -- where the last compile's output.pdf landed
+  log_path = nil, -- where the last compile's output.log landed
   pdf_opened = {}, -- path -> true once a viewer has been launched for it
   pdf_pid = nil, -- viewer process, when we started it (used to find it on D-Bus)
   build_id = nil, -- identifier of the last compile
@@ -157,6 +159,7 @@ function M.setup(opts)
     group = group,
     callback = function()
       remove_server_state(M._state.pdf_path)
+      ctl.remove_session()
       sync.flush_manifest()
     end,
   })
@@ -335,6 +338,7 @@ function M._connect_project(cookie, project_id, project_name)
 
     -- Start file sync (if sync_dir configured)
     sync.start(project_name)
+    ctl.write_session(M._state)
     sync.sync_all(M._state, project._project_tree)
 
     -- Show tree immediately
@@ -1500,39 +1504,82 @@ function M._show_history(updates)
   end)
 end
 
-function M.compile()
+-- Overleaf answers a compile request only when the build is done, and allows
+-- builds of up to four minutes on paid plans.
+local COMPILE_TIMEOUT_MS = 300000
+
+---@param opts table|nil { timeout_ms = number }
+---@param on_done function|nil called once with (err, result) after the PDF, if any, is on disk
+function M.compile(opts, on_done)
+  on_done = on_done or function() end
   if not M._state.connected then
     config.log('warn', 'Not connected. Run :Overleaf connect first.')
+    on_done({ message = 'not connected to an Overleaf project' })
     return
   end
 
   config.log('info', 'Compiling...')
 
-  bridge.request('compile', {
-    cookie = config.get().cookie,
-    csrfToken = M._state.csrf_token,
-    projectId = M._state.project_id,
-  }, function(err, result)
+  local timeout_ms = opts and opts.timeout_ms or COMPILE_TIMEOUT_MS
+  local project_id = M._state.project_id
+
+  local function on_reply(err, result)
     if err then
       config.log('error', 'Compile failed: %s', err.message)
+      on_done(err)
+      return
+    end
+    if M._state.project_id ~= project_id then
+      on_done({ message = 'the project was closed in Neovim meanwhile' })
       return
     end
 
     -- Kept even on a failed compile: the ids address the build, and a stale
     -- build still answers SyncTeX until the server evicts it.
-    M._state.build_id = result.buildId
-    M._state.clsi_server_id = result.clsiServerId
+    -- JSON null, which is truthy in Lua: no PDF, or a server with one CLSI node.
+    local function value(field) return field ~= vim.NIL and field or nil end
+    local clsi_server_id = value(result.clsiServerId)
+    M._state.build_id = value(result.buildId)
+    M._state.clsi_server_id = clsi_server_id
 
-    if result.status == 'success' then
-      config.log('info', 'Compile succeeded')
-      -- Auto-download and open PDF
-      M._open_pdf(result.outputFiles or {}, result.clsiServerId)
-    else
+    local log_text = result.log or ''
+    local log_path, log_err = ctl.write_compile_log(M._state.project_name, log_text)
+    M._state.log_path = log_path
+    vim.schedule(function() M._parse_compile_log(log_text) end)
+
+    local outcome = {
+      status = result.status,
+      build_id = M._state.build_id,
+      log = log_text,
+      log_path = log_path,
+      log_error = log_err,
+    }
+    if result.status ~= 'success' then
       config.log('warn', 'Compile status: %s', result.status)
+      on_done(nil, outcome)
+      return
     end
 
-    vim.schedule(function() M._parse_compile_log(result.log or '') end)
-  end)
+    config.log('info', 'Compile succeeded')
+    -- Auto-download and open PDF
+    M._open_pdf(result.outputFiles or {}, clsi_server_id, function(download_err)
+      outcome.download_error = download_err
+      if not download_err then outcome.pdf_path = M._state.pdf_path end
+      on_done(nil, outcome)
+    end)
+  end
+
+  bridge.request('compile', {
+    cookie = config.get().cookie,
+    csrfToken = M._state.csrf_token,
+    projectId = project_id,
+    timeoutMs = timeout_ms,
+  }, function(err, result)
+    local ok, lua_err = pcall(on_reply, err, result)
+    if ok then return end
+    config.log('error', 'Compile result could not be handled: %s', lua_err)
+    on_done({ message = 'internal error: ' .. tostring(lua_err) })
+  end, timeout_ms + 20000) -- the bridge also fetches the log after the build
 end
 
 --- Set the project's main document (what :Overleaf compile builds).
@@ -1634,7 +1681,10 @@ local function fetch_synctex_db(output_files, clsi_server_id, callback)
   end)
 end
 
-function M._open_pdf(output_files, clsi_server_id)
+function M._open_pdf(output_files, clsi_server_id, on_done)
+  local function finish(err)
+    if on_done then on_done(err) end
+  end
   local pdf_file = nil
   for _, f in ipairs(output_files) do
     if f.path == 'output.pdf' then
@@ -1644,6 +1694,7 @@ function M._open_pdf(output_files, clsi_server_id)
   end
   if not pdf_file or not pdf_file.url then
     config.log('error', 'Compile succeeded but no output.pdf was returned')
+    finish('Compile succeeded but no output.pdf was returned')
     return
   end
 
@@ -1660,6 +1711,7 @@ function M._open_pdf(output_files, clsi_server_id)
   }, function(err, result)
     if err then
       config.log('error', 'PDF download failed: %s', err.message)
+      finish(err.message)
       return
     end
     if M._state.pdf_path and M._state.pdf_path ~= result.path then remove_server_state(M._state.pdf_path) end
@@ -1667,6 +1719,7 @@ function M._open_pdf(output_files, clsi_server_id)
     write_server_state(result.path)
     M._state.synctex_path = nil
     M._state.synctex_root = nil
+    finish(nil)
 
     fetch_synctex_db(output_files, clsi_server_id, function(db_err)
       if db_err then
@@ -2264,6 +2317,7 @@ function M._teardown(stop_bridge, callback)
 
   -- Stop file sync watchers
   remove_server_state(M._state.pdf_path)
+  ctl.remove_session()
   sync.stop()
 
   -- Clear collaborator cursors and comments
@@ -2317,6 +2371,7 @@ function M._teardown(stop_bridge, callback)
   M._state.public_id = nil
   M._state.root_doc_id = nil
   M._state.pdf_path = nil
+  M._state.log_path = nil
   M._state.pdf_opened = {}
   M._state.pdf_pid = nil
   M._state.build_id = nil
@@ -2363,25 +2418,58 @@ end
 
 mode.on_change(function() M._apply_mode_to_buffers() end)
 
+local function flush_edits()
+  local docs = vim.tbl_values(M._state.documents)
+  for _, doc in ipairs(docs) do
+    buffer.reconcile(doc)
+    doc:flush()
+  end
+  return docs
+end
+
+local function has_unsent(doc) return doc.inflight_op or doc.pending_ops or buffer.has_pending(doc) end
+
+local function edits_sent(docs)
+  for _, doc in ipairs(docs) do
+    if has_unsent(doc) then return false end
+  end
+  return true
+end
+
 --- Send everything typed so far, so it goes out under the mode it was typed in.
 --- A suggestion is decided per update; edits still queued when the mode flips
 --- would otherwise be sent under the new one.
 ---@param timeout_ms number
 ---@return boolean drained
 function M._drain_edits(timeout_ms)
-  local docs = vim.tbl_values(M._state.documents)
-  for _, doc in ipairs(docs) do
-    buffer.reconcile(doc)
-    doc:flush()
-  end
+  local docs = flush_edits()
+  return vim.wait(timeout_ms, function() return edits_sent(docs) end, 20)
+end
 
-  local function idle()
-    for _, doc in ipairs(docs) do
-      if doc.inflight_op or doc.pending_ops or buffer.has_pending(doc) then return false end
+--- Like _drain_edits, without blocking the editor, and also waiting for
+--- changed or new mirror files that are being uploaded.
+---@param timeout_ms number
+---@param callback function called with (drained, unsent), unsent naming what is still on its way
+function M._drain_edits_async(timeout_ms, callback)
+  flush_edits()
+  local deadline = vim.uv.now() + timeout_ms
+  local function check()
+    -- Read the document list each time: a new mirror file joins as a document.
+    local unsent = sync.unsent()
+    for _, doc in pairs(M._state.documents) do
+      if has_unsent(doc) or doc._joining or doc._rejoining or doc._external_waiting then
+        table.insert(unsent, doc.path)
+      end
     end
-    return true
+    if #unsent == 0 then
+      callback(true, unsent)
+    elseif vim.uv.now() >= deadline then
+      callback(false, unsent)
+    else
+      vim.defer_fn(check, 20)
+    end
   end
-  return vim.wait(timeout_ms, idle, 20)
+  check()
 end
 
 --- Switch between editing, suggesting and viewing.
