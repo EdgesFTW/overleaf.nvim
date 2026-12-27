@@ -41,6 +41,7 @@ M._dir_inodes = {} -- directory -> inode, for rename-replaced folders
 M._new_file_timers = {} -- disk path -> stability timer
 M._creating = {} -- project path -> true while create/upload is in flight
 M._forgotten = {} -- disk path -> bytes left behind by a fileRef deleted on Overleaf
+M._leftover = nil -- disk path -> true for new files that were there before connecting (nil until looked for)
 M._closed_syncs = {} -- token -> project path while _sync_closed_doc sends a disk edit
 M._syncing_all = nil -- the generation whose sync_all is still joining documents
 M._folder_pending = {} -- project folder path -> waiting callbacks
@@ -253,6 +254,7 @@ function M.stop()
   M._creating = {}
   M._closed_syncs = {}
   M._forgotten = {}
+  M._leftover = nil
   M._folder_pending = {}
   M._new_file_state = nil
   for _, w in pairs(M._watchers) do
@@ -1264,12 +1266,51 @@ function M.watch_directory(dir)
   M._dir_inodes[dir] = stat.ino
 end
 
+--- Find the files that are in the mirror but not on Overleaf before the first
+--- sync of a connection. They may be copies of documents deleted there since, so
+--- they are not imported automatically: that would bring them back for everyone.
+local function find_leftovers()
+  if M._leftover then return end
+  M._leftover = {}
+  if not new_files_enabled() then return end
+  local project = require('overleaf.project')
+  local found = {}
+  local function visit(dir, prefix)
+    for name, kind in vim.fs.dir(dir) do
+      if kind == 'directory' and not ignored_name(name, true) then
+        visit(dir .. '/' .. name, prefix .. name .. '/')
+      elseif kind == 'file' and not ignored_name(name, false) and not project.path_exists(prefix .. name) then
+        local ext = (name:match('%.([^%.]+)$') or ''):lower()
+        if TEXT_EXTENSIONS[ext] or binary_allowed(ext) then
+          M._leftover[dir .. '/' .. name] = true
+          table.insert(found, prefix .. name)
+        end
+      end
+    end
+  end
+  visit(M._sync_dir, '')
+  if #found == 0 then return end
+  table.sort(found)
+  config.log(
+    'warn',
+    '%d file(s) in the mirror are not on Overleaf and were not uploaded, as they may have been deleted there: %s%s. '
+      .. ':Overleaf sync import uploads them',
+    #found,
+    table.concat(vim.list_slice(found, 1, 10), ', '),
+    #found > 10 and ', and ' .. #found - 10 .. ' more' or ''
+  )
+end
+
 --- Scan current folders and add watches for folders created after connect.
 --- Called on directory events as well as at the end of the initial sync.
 function M.scan_new_files(state, manual)
   if not M._sync_dir then return end
   for path, bytes in pairs(M._forgotten) do
     if read_bytes(path) ~= bytes then M._forgotten[path] = nil end
+  end
+  if manual then M._leftover = {} end
+  for path in pairs(M._leftover or {}) do
+    if not vim.uv.fs_lstat(path) then M._leftover[path] = nil end
   end
   local seen = {}
   local function visit(dir, prefix)
@@ -1292,6 +1333,7 @@ function M.scan_new_files(state, manual)
           and not M._creating[rel]
           and not M._held[path]
           and not M._forgotten[path]
+          and not (M._leftover and M._leftover[path])
         then
           check_stable_file(path, state, manual)
         end
@@ -1709,6 +1751,7 @@ function M.sync_all(state, project_tree, callback)
   manifest_open(state.project_id)
   local sync_generation = M._generation
   M._syncing_all = sync_generation
+  find_leftovers()
 
   local docs = {}
   local files = {}

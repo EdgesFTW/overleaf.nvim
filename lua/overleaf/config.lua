@@ -19,10 +19,10 @@ M._config = {
   -- downloaded for forward search even when this is false.
   inverse_search = true,
   sync_dir = nil, -- Local file sync directory (nil = disabled; enables external tool integration)
-  -- Import newly created mirror files automatically. false (default) keeps
-  -- them on disk only; true imports Overleaf text-document extensions. Use
+  -- Import mirror files created while connected automatically. true (default) imports
+  -- Overleaf text-document extensions; false keeps new files on disk only. Use
   -- { binary = { 'png', 'pdf' } } to also allow those fileRef uploads.
-  sync_new_files = false,
+  sync_new_files = true,
   -- Files Overleaf stores as binary "fileRefs" (anything whose extension is
   -- not on its text whitelist, e.g. .asm or .c) have no real-time document
   -- behind them, so they can only be edited by re-uploading the whole file.

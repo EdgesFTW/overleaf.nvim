@@ -186,7 +186,7 @@ merge has neither dependency.
 
 ## Phase 3: files created on disk (opt-in)
 
-**Done 2026-10-12.** `sync_new_files = false` (default), `true` (Overleaf's text extensions), or
+**Done 2026-10-12.** `sync_new_files = false` (the default until 2026-12-27), `true` (Overleaf's text extensions), or
 `{ binary = { 'png', … } }`; `:Overleaf sync status` lists disk-only files, files missing on disk
 and held changes.
 - A new text file is created with `createDoc` (and `createFolder` for missing parents). The

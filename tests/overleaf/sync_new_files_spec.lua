@@ -69,7 +69,7 @@ describe('new files in the disk mirror', function()
     sync.sync_all(state, project._project_tree)
   end
 
-  it('leaves new files alone by default but reports them in sync status', function()
+  it('leaves new files alone when off but reports them in sync status', function()
     start_watching(false)
     write(sync.file_path('draft.tex'), 'draft')
     vim.wait(650, function() return false end)
@@ -86,6 +86,43 @@ describe('new files in the disk mirror', function()
     sync.import_all(state)
     assert.is_true(vim.wait(4000, function() return #calls_of(calls, 'applyOtUpdate') == 1 end))
     assert.is_not_nil(project.get_doc_by_path('manual.tex'))
+  end)
+
+  it('keeps files that were there before connecting local, and says so', function()
+    local log, warned = config.log, {}
+    config.log = function(level, fmt, ...)
+      if level == 'warn' then table.insert(warned, fmt:format(...)) end
+    end
+    write(sync.file_path('deleted.tex'), 'deleted on Overleaf')
+    write(sync.file_path('notes.zip'), 'not importable, so not listed')
+    start_watching(true)
+    config.log = log
+    assert.are.equal(1, #warned)
+    assert.is_truthy(warned[1]:find('1 file(s)', 1, true) and warned[1]:find('deleted.tex', 1, true))
+
+    -- Neither an edit, a directory event nor a second sync uploads it.
+    write(sync.file_path('deleted.tex'), 'edited')
+    sync.sync_all(state, project._project_tree)
+    write(sync.file_path('new.tex'), 'made while connected')
+    assert.is_true(vim.wait(4000, function() return #calls_of(calls, 'applyOtUpdate') == 1 end))
+    vim.wait(650, function() return false end)
+    assert.are.equal(1, #calls_of(calls, 'createDoc'))
+    assert.are.equal('new.tex', calls_of(calls, 'createDoc')[1].params.name)
+    assert.is_true(vim.tbl_contains(sync.status(project._project_tree).disk_only, 'deleted.tex'))
+
+    sync.import_all(state)
+    assert.is_true(vim.wait(4000, function() return #calls_of(calls, 'applyOtUpdate') == 2 end))
+    assert.is_not_nil(project.get_doc_by_path('deleted.tex'))
+  end)
+
+  it('imports a file made again after the one from before connecting was removed', function()
+    write(sync.file_path('a.tex'), 'old')
+    start_watching(true)
+    vim.fn.delete(sync.file_path('a.tex'))
+    assert.is_true(vim.wait(2000, function() return next(sync._leftover) == nil end))
+    write(sync.file_path('a.tex'), 'new')
+    assert.is_true(vim.wait(4000, function() return #calls_of(calls, 'applyOtUpdate') == 1 end))
+    assert.are.equal('a.tex', calls_of(calls, 'createDoc')[1].params.name)
   end)
 
   it('creates a nested folder and document, then sends its content through OT', function()

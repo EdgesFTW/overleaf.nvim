@@ -287,9 +287,9 @@ require('overleaf').setup({
   -- Local file sync directory for external tools like Claude Code (default: nil = disabled)
   -- When set, all documents are mirrored to disk and external changes are synced back.
   sync_dir = '~/.overleaf',
-  -- New files made in the mirror stay local by default. Set true to import
-  -- Overleaf text documents; list binary extensions to allow fileRef uploads.
-  sync_new_files = false, -- or true, or { binary = { 'png', 'pdf' } }
+  -- New text files made in the mirror while connected are created on Overleaf.
+  -- Set false to keep them local; list binary extensions to allow fileRef uploads as well.
+  sync_new_files = true, -- or false, or { binary = { 'png', 'pdf' } }
   -- Files Overleaf stores as binary but whose content is text (.asm, .c, ...):
   -- 'auto' (default) edits them by re-upload, a list like { 'asm', 'c' }
   -- restricts that to those extensions, false leaves them download-only.
@@ -326,9 +326,12 @@ require('overleaf').setup({
 
 When connected to a project, all text documents are synced to `~/.overleaf/<project-name>/`. External tools can read and edit these files — changes are automatically detected and synced back to Overleaf.
 
-New files made on disk stay local by default. Set `sync_new_files = true` to
-create Overleaf documents from new files with Overleaf's default text-document
-extensions (including `tex`, `bib`, `sty`, `cls`, `txt`, and `md`). Use
+New files made on disk are created on Overleaf when they have one of Overleaf's
+default text-document extensions (including `tex`, `bib`, `sty`, `cls`, `txt`, and
+`md`). Only files made while connected are: one that is already in the mirror when
+you connect may be a copy of a document deleted on Overleaf, so it stays local,
+even if you edit it, and a warning lists it. `:Overleaf sync import` uploads those
+too. Set `sync_new_files = false` to keep all new files local. Use
 `sync_new_files = { binary = { 'png', 'pdf' } }` to allow those fileRef uploads
 as well. A new subfolder is created in the project before its file. Each
 mirrored folder has its own watcher, and a file is imported after its size is
@@ -459,8 +462,8 @@ file in the mirror is the upload:
 | To | Do |
 |---|---|
 | Read or edit a document | Read or edit the file in the mirror. |
-| Add a document | Create the file. Needs `sync_new_files`; otherwise it stays local. |
-| Upload a new image or PDF | Copy it into the mirror. Needs its extension in `sync_new_files.binary`. |
+| Add a document | Create the file while Neovim is connected. (With `sync_new_files = false` it stays local.) |
+| Upload a new image or PDF | Copy it into the mirror while connected. Needs its extension in `sync_new_files.binary`. |
 | Replace an image or PDF | `overleaf-ctl delete fig.png`, then copy the new one into the mirror as above. Only overwriting it is not sent, and `sync-status` does not show it. |
 | Check that everything was sent | `sync-status`: `sending` is false, and `held`, `conflicts` and `disk_only` are empty |
 | Rename | `overleaf-ctl rename old.tex new.tex`, which also renames the local file. `mv` is not sent. |
